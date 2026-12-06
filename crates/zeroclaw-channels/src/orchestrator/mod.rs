@@ -6519,9 +6519,56 @@ async fn run_draft_updater(
         turn_flush_narration,
         outbound_hooks,
         outbound_channel,
+        false,
         rx,
     )
     .await;
+}
+
+/// Draft header shown above streamed provider reasoning when a channel opts in
+/// via `channels.<type>.<alias>.show_reasoning`.
+const REASONING_DRAFT_HEADER: &str = "\u{1F9E0} thinking";
+/// Closes the reasoning block so the live draft still reads as one message when
+/// the answer text follows.
+const REASONING_DRAFT_FOOTER: &str = "----";
+
+/// Render the single live draft from the reasoning and answer accumulators.
+///
+/// The draft is one message, so both parts are joined here rather than fought
+/// over by two `update_draft` callers. Reasoning is scrubbed because it is raw
+/// model output that can echo credentials; it is trimmed so a lone newline does
+/// not leave a stray block.
+fn reasoning_draft_frame(reasoning: &str, answer: &str) -> String {
+    let thinking = zeroclaw_runtime::security::scrub(reasoning).trim().to_string();
+    if thinking.is_empty() {
+        return answer.to_string();
+    }
+    if answer.is_empty() {
+        return format!("{REASONING_DRAFT_HEADER}\n{thinking}\n{REASONING_DRAFT_FOOTER}");
+    }
+    format!("{REASONING_DRAFT_HEADER}\n{thinking}\n{REASONING_DRAFT_FOOTER}\n\n{answer}")
+}
+
+/// Whether the channel named by `channel_composite` (`<type>.<alias>`) asked to
+/// surface provider reasoning in its live draft.
+///
+/// Only Telegram implements the knob today; every other channel keeps the
+/// upstream default of withholding reasoning.
+fn channel_shows_reasoning(
+    config: &zeroclaw_config::schema::Config,
+    channel_composite: &str,
+) -> bool {
+    let Some((channel_type, alias)) = channel_composite.split_once('.') else {
+        return false;
+    };
+    if !channel_type.eq_ignore_ascii_case("telegram") {
+        return false;
+    }
+    config
+        .channels
+        .telegram
+        .get(alias)
+        .is_some_and(|cfg| cfg.show_reasoning)
 }
 
 /// Retain the visible frame for MultiMessage finalization while applying the
@@ -6538,10 +6585,15 @@ async fn run_draft_updater_with_leak_detection(
     turn_flush_narration: bool,
     outbound_hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
     outbound_channel: String,
+    /// Whether this channel surfaces provider reasoning in the live draft.
+    show_reasoning: bool,
     mut rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
 ) {
     use zeroclaw_runtime::agent::loop_::StreamDelta;
     let mut accumulated = String::new();
+    // Reasoning accumulates separately from answer text: it is shown above the
+    // answer in the draft, then dropped once the final reply is delivered.
+    let mut reasoning_accumulated = String::new();
     // Watermark of narration already run through outbound policy this stream, so
     // a completed turn crosses the (non-idempotent) hook exactly once across the
     // `Status` and `FlushBarrier` events.
@@ -6629,20 +6681,51 @@ async fn run_draft_updater_with_leak_detection(
                 }
             }
             // Provider reasoning is opt-in at each channel surface. The
-            // generic draft path has no such presentation policy, so it must
-            // not disclose it merely because the runtime now carries it.
-            StreamDelta::Reasoning(_) => {}
-            StreamDelta::Text(text) => {
-                accumulated.push_str(&text);
-                let visible = redact_channel_outbound_leaks(
+            // generic draft path has no presentation policy of its own, so it
+            // only discloses reasoning when the channel asked for it.
+            StreamDelta::Reasoning(text) => {
+                if !show_reasoning {
+                    continue;
+                }
+                reasoning_accumulated.push_str(&text);
+                // The draft is one message: reasoning and answer share it, so
+                // re-render from both accumulators instead of overwriting. The
+                // answer half goes through the same sanitizer the Text branch
+                // uses, so no protocol payload rides along.
+                let answer = redact_channel_outbound_leaks(
                     &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
                     &leak_detection,
                     content_format,
                 );
+                let visible = reasoning_draft_frame(&reasoning_accumulated, &answer);
+                if let Err(e) = channel
+                    .update_draft(&reply_target, &draft_id, &visible)
+                    .await
+                {
+                    ::zeroclaw_log::record!(
+                        DEBUG,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                        "Draft reasoning update failed"
+                    );
+                }
+            }
+            StreamDelta::Text(text) => {
+                accumulated.push_str(&text);
+                let answer = redact_channel_outbound_leaks(
+                    &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
+                    &leak_detection,
+                    content_format,
+                );
+                let visible = if show_reasoning && !reasoning_accumulated.is_empty() {
+                    reasoning_draft_frame(&reasoning_accumulated, &answer)
+                } else {
+                    answer.clone()
+                };
                 // Keep the exact visible frame used for MultiMessage offsets;
                 // retaining the raw accumulation here could reintroduce a
                 // protocol payload during finalization.
-                *streamed_text.lock().unwrap_or_else(|e| e.into_inner()) = visible.clone();
+                *streamed_text.lock().unwrap_or_else(|e| e.into_inner()) = answer;
                 if let Err(e) = channel
                     .update_draft(&reply_target, &draft_id, &visible)
                     .await
@@ -10372,6 +10455,9 @@ async fn process_channel_message_body(
                 let streamed_draft_text = Arc::clone(&streamed_draft_text);
                 let leak_detection = ctx.prompt_config.security.leak_detection.clone();
                 let content_format = turn_outbound_content_format(&ctx, &channel_composite);
+                // Resolved before the move: `ctx` is consumed by the task below.
+                let show_reasoning =
+                    channel_shows_reasoning(ctx.prompt_config.as_ref(), &channel_composite);
                 Some(zeroclaw_spawn::spawn!(async move {
                     let _lease = draft_lease;
                     run_draft_updater_with_leak_detection(
@@ -10385,6 +10471,7 @@ async fn process_channel_message_body(
                         turn_flush_narration,
                         outbound_hooks,
                         outbound_channel,
+                        show_reasoning,
                         rx,
                     )
                     .await;
@@ -57481,6 +57568,7 @@ Done."#;
             false,
             None,
             String::new(),
+            false,
             rx,
         )
         .await;
@@ -57561,6 +57649,7 @@ Done."#;
             false,
             None,
             String::new(),
+            false,
             rx,
         )
         .await;
@@ -57651,6 +57740,7 @@ Done."#;
             false,
             None,
             String::new(),
+            false,
             rx,
         )
         .await;
@@ -57722,6 +57812,7 @@ Done."#;
             false,
             None,
             String::new(),
+            false,
             rx,
         )
         .await;
@@ -57793,6 +57884,7 @@ Done."#;
                 false,
                 None,
                 String::new(),
+                false,
                 rx,
             )
             .await;
@@ -57905,6 +57997,7 @@ Done."#;
                 false,
                 None,
                 String::new(),
+                false,
                 rx,
             )
             .await;
@@ -58021,6 +58114,7 @@ Done."#;
             false,
             None,
             String::new(),
+            false,
             rx,
         )
         .await;
@@ -58172,6 +58266,7 @@ Done."#;
             false,
             None,
             String::new(),
+            false,
             rx,
         )
         .await;
@@ -58259,6 +58354,7 @@ Done."#;
             false,
             None,
             String::new(),
+            false,
             rx,
         )
         .await;

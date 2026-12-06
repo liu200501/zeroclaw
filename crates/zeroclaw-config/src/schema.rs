@@ -18103,6 +18103,16 @@ pub struct TelegramConfig {
     /// newest send is dropped and a `WARN` is logged.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
+
+    /// Show the provider's reasoning stream as a live "thinking" draft.
+    ///
+    /// Off by default: upstream deliberately withholds reasoning from every
+    /// channel surface unless that surface opts in. When enabled, reasoning
+    /// deltas are appended to the streaming draft under a marker line so the
+    /// user can watch the model think before the answer lands.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub show_reasoning: bool,
 }
 
 impl Default for TelegramConfig {
@@ -18128,6 +18138,7 @@ impl Default for TelegramConfig {
             reply_min_interval_secs: 0,
             reply_queue_depth_max: 0,
             debounce_ms: None,
+            show_reasoning: false,
         }
     }
 }

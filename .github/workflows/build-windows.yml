@@ -1,0 +1,80 @@
+name: build-windows
+
+# Manual-only: builds a patched Windows x64 binary of the fork.
+# The only reason this exists is the local reasoning-display patch, so it
+# stays off every automatic trigger and never touches a release.
+on:
+  workflow_dispatch:
+    inputs:
+      features:
+        description: "Cargo features (comma separated). Leave empty to use the crate defaults."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: win-x64-patched
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $features = "${{ inputs.features }}".Trim()
+          if ($features) {
+            Write-Host "Building with explicit features: $features"
+            cargo build --release --locked --no-default-features --features $features --target x86_64-pc-windows-msvc
+          } else {
+            Write-Host "Building with crate default features"
+            cargo build --release --locked --target x86_64-pc-windows-msvc
+          }
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          $out = "dist"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $binaries = Get-ChildItem "target/x86_64-pc-windows-msvc/release/*.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch '\.d$' }
+          if (-not $binaries) { throw "no .exe produced" }
+          foreach ($b in $binaries) {
+            Write-Host ("artifact: {0} ({1:N0} bytes)" -f $b.Name, $b.Length)
+            Copy-Item $b.FullName -Destination $out
+          }
+
+      - name: Show patch context in log
+        shell: pwsh
+        run: |
+          $log = git log --oneline -3
+          Write-Host "HEAD commits:"
+          $log | ForEach-Object { Write-Host "  $_" }
+          Write-Host ""
+          Write-Host "Reasoning patch markers:"
+          Select-String -Path "crates/zeroclaw-channels/src/orchestrator/mod.rs" -Pattern "show_reasoning|REASONING_DRAFT_HEADER" |
+            Select-Object -First 6 | ForEach-Object { Write-Host ("  {0}:{1}" -f $_.LineNumber, $_.Line.Trim()) }
+          Select-String -Path "crates/zeroclaw-config/src/schema.rs" -Pattern "pub show_reasoning" |
+            ForEach-Object { Write-Host ("  {0}:{1}" -f $_.LineNumber, $_.Line.Trim()) }
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: zeroclaw-windows-x64-patched
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 14
