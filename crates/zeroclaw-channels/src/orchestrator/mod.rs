@@ -8569,6 +8569,19 @@ fn matrix_single_message_streaming_enabled(
     matrix_single_message_streaming_enabled_for_config(ctx.prompt_config.as_ref(), msg)
 }
 
+fn telegram_wants_reasoning(
+    config: &zeroclaw_config::schema::Config,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> bool {
+    if msg.channel != "telegram" {
+        return false;
+    }
+    msg.channel_alias
+        .as_ref()
+        .and_then(|alias| config.channels.telegram.get(alias))
+        .is_some_and(|cfg| cfg.show_reasoning)
+}
+
 fn matrix_stream_reasoning_for_config(
     config: &zeroclaw_config::schema::Config,
     msg: &zeroclaw_api::channel::ChannelMessage,
@@ -10629,6 +10642,13 @@ async fn process_channel_message_body(
     let mut loop_knobs = LoopKnobs::default();
     if matrix_single_message_streaming {
         loop_knobs.draft_reasoning = matrix_stream_reasoning(ctx.as_ref(), &msg);
+    }
+    // Telegram opt-in: without Full the loop only emits a liveness tick, so no
+    // reasoning delta ever reaches the draft renderer downstream.
+    if loop_knobs.draft_reasoning != zeroclaw_config::schema::StreamReasoningMode::Full
+        && telegram_wants_reasoning(ctx.prompt_config.as_ref(), &msg)
+    {
+        loop_knobs.draft_reasoning = zeroclaw_config::schema::StreamReasoningMode::Full;
     }
     let turn_id = uuid::Uuid::new_v4().to_string();
     // This frame owns the turn id and the model-switch retry below, so it
