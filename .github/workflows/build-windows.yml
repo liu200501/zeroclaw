@@ -1,18 +1,33 @@
 name: build-windows
 
-# Manual-only: builds a patched Windows x64 binary of the fork.
-# The only reason this exists is the local reasoning-display patch, so it
-# stays off every automatic trigger and never touches a release.
+# Manual-only: builds a patched Windows x64 binary of the fork and publishes
+# it as a GitHub Release. There is no automatic trigger, so pushing code never
+# starts a build or cuts a release on its own.
 on:
   workflow_dispatch:
     inputs:
+      tag:
+        description: "Release tag (for example 1.0.0me). Required."
+        required: true
+        type: string
+      title:
+        description: "Release title. Leave empty to use the tag."
+        required: false
+        default: ""
+        type: string
+      draft:
+        description: "Create the release as a draft (unpublished)."
+        required: false
+        default: false
+        type: boolean
       features:
         description: "Cargo features (comma separated). Leave empty to use the crate defaults."
         required: false
         default: ""
+        type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -57,24 +72,44 @@ jobs:
             Write-Host ("artifact: {0} ({1:N0} bytes)" -f $b.Name, $b.Length)
             Copy-Item $b.FullName -Destination $out
           }
+          $hash = Get-FileHash "$out/zeroclaw.exe" -Algorithm SHA256
+          "$($hash.Hash.ToLower())  zeroclaw.exe" | Set-Content "$out/SHA256SUMS.txt" -Encoding ascii
+          Write-Host ("sha256: " + $hash.Hash.ToLower())
 
-      - name: Show patch context in log
+      - name: Describe patch
         shell: pwsh
         run: |
-          $log = git log --oneline -3
-          Write-Host "HEAD commits:"
-          $log | ForEach-Object { Write-Host "  $_" }
-          Write-Host ""
-          Write-Host "Reasoning patch markers:"
-          Select-String -Path "crates/zeroclaw-channels/src/orchestrator/mod.rs" -Pattern "show_reasoning|REASONING_DRAFT_HEADER" |
-            Select-Object -First 6 | ForEach-Object { Write-Host ("  {0}:{1}" -f $_.LineNumber, $_.Line.Trim()) }
-          Select-String -Path "crates/zeroclaw-config/src/schema.rs" -Pattern "pub show_reasoning" |
-            ForEach-Object { Write-Host ("  {0}:{1}" -f $_.LineNumber, $_.Line.Trim()) }
+          $sha = "${{ github.sha }}"
+          $short = $sha.Substring(0, 12)
+          $lines = @()
+          $lines += "Patched Windows x64 build of the fork."
+          $lines += ""
+          $lines += "Adds ``channels.telegram.<alias>.show_reasoning`` (default ``false``)."
+          $lines += "When enabled, the model's reasoning streams into the live Telegram draft above the answer."
+          $lines += ""
+          $lines += "Commit: ``$short``"
+          $body = $lines -join "`n"
+          $body | Out-File -FilePath release-notes.md -Encoding utf8NoBOM
+          Write-Host $body
 
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
         with:
-          name: zeroclaw-windows-x64-patched
-          path: dist/*.exe
-          if-no-files-found: error
-          retention-days: 14
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.title != '' && inputs.title || inputs.tag }}
+          body_path: release-notes.md
+          files: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
+          draft: ${{ inputs.draft }}
+          prerelease: false
+          fail_on_unmatched_files: true
+
+      - name: Summary
+        shell: pwsh
+        run: |
+          Write-Host "Release tag : ${{ inputs.tag }}"
+          Write-Host "Release name: ${{ inputs.title != '' && inputs.title || inputs.tag }}"
+          Write-Host "Draft       : ${{ inputs.draft }}"
+          Write-Host ""
+          Write-Host "Download: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ inputs.tag }}"
