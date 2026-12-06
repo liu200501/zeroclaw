@@ -319,6 +319,13 @@ pub(crate) async fn call_provider(
     let prepared_messages = original_request.messages;
     let request_tools = original_request.tools;
 
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+            ::serde_json::json!({"stream": should_consume_provider_stream, "draft_reasoning": format!("{:?}", ctx.draft_reasoning), "has_on_delta": ctx.on_delta.is_some()})
+        ),
+        "provider call consuming stream"
+    );
     let (chat_result, accounting) = if should_consume_provider_stream {
         // The stream is lazily consumed inside this call-scoped owner. Its
         // permitted non-stream recovery therefore shares the same Reliable
