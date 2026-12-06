@@ -10645,11 +10645,33 @@ async fn process_channel_message_body(
     }
     // Telegram opt-in: without Full the loop only emits a liveness tick, so no
     // reasoning delta ever reaches the draft renderer downstream.
+    let telegram_reasoning_opt_in = telegram_wants_reasoning(ctx.prompt_config.as_ref(), &msg);
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+            ::serde_json::json!({
+                "channel": msg.channel,
+                "channel_alias": msg.channel_alias,
+                "telegram_opt_in": telegram_reasoning_opt_in,
+                "draft_reasoning_before": format!("{:?}", loop_knobs.draft_reasoning),
+            })
+        ),
+        "reasoning opt-in resolved"
+    );
     if loop_knobs.draft_reasoning != zeroclaw_config::schema::StreamReasoningMode::Full
-        && telegram_wants_reasoning(ctx.prompt_config.as_ref(), &msg)
+        && telegram_reasoning_opt_in
     {
         loop_knobs.draft_reasoning = zeroclaw_config::schema::StreamReasoningMode::Full;
     }
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+            ::serde_json::json!({
+                "draft_reasoning_after": format!("{:?}", loop_knobs.draft_reasoning),
+            })
+        ),
+        "reasoning mode decided"
+    );
     let turn_id = uuid::Uuid::new_v4().to_string();
     // This frame owns the turn id and the model-switch retry below, so it
     // backstops the turn's elicitation hint record: a switch handoff whose
