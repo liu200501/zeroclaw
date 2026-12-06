@@ -6585,7 +6585,7 @@ async fn run_draft_updater_with_leak_detection(
     turn_flush_narration: bool,
     outbound_hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
     outbound_channel: String,
-    /// Whether this channel surfaces provider reasoning in the live draft.
+    // Whether this channel surfaces provider reasoning in the live draft.
     show_reasoning: bool,
     mut rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
 ) {
